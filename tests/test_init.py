@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -35,6 +36,8 @@ class FakeMarketplace:
         # What a failed install leaves behind: "on", or "unavailable" when
         # GitHub can't be reached
         self.state_after_failure = "on"
+        # Set to hold an install until the event is set
+        self.hold: asyncio.Event | None = None
         self.calls = 0
         self.installed = "1.0"
         self.latest = "2.0"
@@ -58,6 +61,8 @@ class FakeMarketplace:
     async def _install(self, call: ServiceCall) -> None:
         self.calls += 1
         self.write(in_progress=True)
+        if self.hold:
+            await self.hold.wait()
         if self.fail:
             # A failed install clears in_progress, as the update entity does
             if self.state_after_failure == "on":
@@ -85,6 +90,13 @@ def _entity_id(
     )
     assert entity_id
     return entity_id
+
+
+async def _turn(hass: HomeAssistant, switch: str, state: str) -> None:
+    await hass.services.async_call(
+        "switch", f"turn_{state}", {"entity_id": switch}, blocking=True
+    )
+    await hass.async_block_till_done()
 
 
 async def _wait_retry(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
@@ -172,20 +184,73 @@ async def test_switch(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> No
         await _wait_retry(hass, freezer)
     assert fake.calls == MAX_ATTEMPTS
 
-    await hass.services.async_call(
-        "switch", "turn_off", {"entity_id": switch}, blocking=True
-    )
+    await _turn(hass, switch, "off")
     fake.fail = False
     fake.write()
     await hass.async_block_till_done()
     assert fake.calls == MAX_ATTEMPTS
 
-    await hass.services.async_call(
-        "switch", "turn_on", {"entity_id": switch}, blocking=True
-    )
-    await hass.async_block_till_done()
+    await _turn(hass, switch, "on")
     assert fake.calls == MAX_ATTEMPTS + 1
     assert hass.states.get(UPDATE).state == "off"
+
+
+async def test_switch_during_retry_wait(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Off drops the retry that waits; on installs at once, not after the delay."""
+    fake = FakeMarketplace(hass, fail=True)
+    entry = await _setup(hass)
+    switch = _entity_id(hass, entry, "switch", "auto_update")
+    assert fake.calls == 1
+
+    await _turn(hass, switch, "off")
+    await _turn(hass, switch, "on")
+    assert fake.calls == 2
+
+    await _turn(hass, switch, "off")
+    await _wait_retry(hass, freezer)
+    assert fake.calls == 2
+
+
+async def test_switch_off_during_install(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """An install that fails after the switch went off is not tried again."""
+    fake = FakeMarketplace(hass, fail=True)
+    fake.hold = asyncio.Event()
+    entry = await _setup(hass)
+    switch = _entity_id(hass, entry, "switch", "auto_update")
+    await _turn(hass, switch, "off")
+    fake.hold.set()
+    await _wait_retry(hass, freezer)
+    assert fake.calls == 1
+
+    fake.fail = False
+    await _turn(hass, switch, "on")
+    assert fake.calls == 2
+    assert fake.installed == "2.0"
+
+
+async def test_switch_off_and_on_during_last_attempt(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Turning it off and on gives new attempts, also while the last one runs."""
+    fake = FakeMarketplace(hass, fail=True)
+    entry = await _setup(hass)
+    switch = _entity_id(hass, entry, "switch", "auto_update")
+    for _ in range(MAX_ATTEMPTS - 2):
+        await _wait_retry(hass, freezer)
+    fake.hold = asyncio.Event()
+    await _wait_retry(hass, freezer)
+    assert fake.calls == MAX_ATTEMPTS
+
+    await _turn(hass, switch, "off")
+    await _turn(hass, switch, "on")
+    fake.hold.set()
+    await hass.async_block_till_done()
+    await _wait_retry(hass, freezer)
+    assert fake.calls == MAX_ATTEMPTS + 1
 
 
 async def test_unavailable_after_failure_keeps_attempts(

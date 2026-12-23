@@ -127,6 +127,8 @@ class AutoUpdater:
             # Turning it on again also retries what was given up on
             self._attempts.clear()
             self.async_queue_pending()
+        else:
+            self._async_cancel_retries()
 
     @callback
     def async_queue_pending(self) -> None:
@@ -235,6 +237,11 @@ class AutoUpdater:
         if state is not None and state.state == STATE_OFF:
             self._attempts.pop(entity_id, None)
             return False
+        if not self.enabled:
+            return False
+        if self._attempts.get(entity_id) is not attempts:
+            # Turned off and on during the install, which starts the count again
+            return True
         if _latest(state) not in (None, version):
             return True
         if attempts.count >= MAX_ATTEMPTS:
@@ -263,6 +270,13 @@ class AutoUpdater:
         )
 
     @callback
+    def _async_cancel_retries(self) -> None:
+        for entity_id, unsub in self._retries.items():
+            unsub()
+            self._busy.discard(entity_id)
+        self._retries.clear()
+
+    @callback
     def _async_issue_updated(self, event: Event) -> None:
         if event.data["action"] != "remove":
             self._async_hide_issue(event.data["issue_id"])
@@ -279,6 +293,4 @@ class AutoUpdater:
     def _async_stop(self) -> None:
         if self._unsub_state:
             self._unsub_state()
-        for unsub in self._retries.values():
-            unsub()
-        self._retries.clear()
+        self._async_cancel_retries()

@@ -46,7 +46,8 @@ warning in the log.
 Both sit on an **Auto update** service device.
 
 - `switch.auto_update`: on (default) installs updates as they appear.
-  Turning it on installs everything already waiting.
+  Turning it on installs everything already waiting. Turning it off drops
+  waiting retries; an install that already runs finishes.
 - `binary_sensor.auto_update_restart_required`: on while an installed update
   waits for a restart. Attribute `repositories` lists them.
 
