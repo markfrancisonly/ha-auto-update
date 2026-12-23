@@ -38,7 +38,10 @@ type AutoUpdateConfigEntry = ConfigEntry[AutoUpdater]
 
 @callback
 def _is_update_entity(data: er.EventEntityRegistryUpdatedData) -> bool:
-    return data["entity_id"].startswith(f"{UPDATE_DOMAIN}.")
+    """Return if an update entity was added, removed or renamed."""
+    return data["entity_id"].startswith(f"{UPDATE_DOMAIN}.") and (
+        data["action"] != "update" or "old_entity_id" in data
+    )
 
 
 @callback
@@ -78,6 +81,7 @@ class AutoUpdater:
         self.signal_restart = f"{DOMAIN}_{entry.entry_id}_restart_required"
         # The switch sets this when it restores its state
         self.enabled = False
+        # Updates go by their entity registry id, which a rename leaves alone
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         # Queued, installing or waiting to retry: state changes leave these
         # alone, so a failed install can't requeue itself past the retry delay
@@ -133,9 +137,9 @@ class AutoUpdater:
     @callback
     def async_queue_pending(self) -> None:
         """Queue every update that is waiting now."""
-        for entity_id in self._update_entity_ids():
-            if _is_pending(self.hass.states.get(entity_id)):
-                self._async_queue(entity_id)
+        for entry in self._update_entries():
+            if _is_pending(self.hass.states.get(entry.entity_id)):
+                self._async_queue(entry.id)
 
     def restart_required(self) -> list[str]:
         """Return the names of the packages that wait for a restart."""
@@ -156,9 +160,9 @@ class AutoUpdater:
             and issue.active
         ]
 
-    def _update_entity_ids(self) -> list[str]:
+    def _update_entries(self) -> list[er.RegistryEntry]:
         return [
-            entry.entity_id
+            entry
             for entry in er.async_get(self.hass).entities.values()
             if entry.platform == MARKETPLACE and entry.domain == UPDATE_DOMAIN
         ]
@@ -169,7 +173,9 @@ class AutoUpdater:
         if self._unsub_state:
             self._unsub_state()
         self._unsub_state = async_track_state_change_event(
-            self.hass, self._update_entity_ids(), self._async_state_changed
+            self.hass,
+            [entry.entity_id for entry in self._update_entries()],
+            self._async_state_changed,
         )
 
     @callback
@@ -178,43 +184,50 @@ class AutoUpdater:
 
     @callback
     def _async_state_changed(self, event: Event[EventStateChangedData]) -> None:
-        if _is_pending(event.data["new_state"]):
-            self._async_queue(event.data["entity_id"])
+        if _is_pending(event.data["new_state"]) and (
+            entry := er.async_get(self.hass).async_get(event.data["entity_id"])
+        ):
+            self._async_queue(entry.id)
+
+    def _state(self, update_id: str) -> State | None:
+        entry = er.async_get(self.hass).async_get(update_id)
+        return self.hass.states.get(entry.entity_id) if entry else None
 
     @callback
-    def _async_queue(self, entity_id: str) -> None:
-        if not self.enabled or entity_id in self._busy or self._gave_up(entity_id):
+    def _async_queue(self, update_id: str) -> None:
+        if not self.enabled or update_id in self._busy or self._gave_up(update_id):
             return
-        self._busy.add(entity_id)
-        self._queue.put_nowait(entity_id)
+        self._busy.add(update_id)
+        self._queue.put_nowait(update_id)
 
-    def _gave_up(self, entity_id: str) -> bool:
-        attempts = self._attempts.get(entity_id)
+    def _gave_up(self, update_id: str) -> bool:
+        attempts = self._attempts.get(update_id)
         return (
             attempts is not None
             and attempts.count >= MAX_ATTEMPTS
-            and attempts.version == _latest(self.hass.states.get(entity_id))
+            and attempts.version == _latest(self._state(update_id))
         )
 
     async def _async_run(self) -> None:
         """Install queued updates one at a time."""
         await self._started.wait()
         while True:
-            entity_id = await self._queue.get()
-            if await self._async_install(entity_id):
-                self._async_retry_later(entity_id)
+            update_id = await self._queue.get()
+            if await self._async_install(update_id):
+                self._async_retry_later(update_id)
             else:
-                self._busy.discard(entity_id)
+                self._busy.discard(update_id)
 
-    async def _async_install(self, entity_id: str) -> bool:
+    async def _async_install(self, update_id: str) -> bool:
         """Install one update; return True to try it again later."""
-        state = self.hass.states.get(entity_id)
-        if not self.enabled or not _is_pending(state):
+        state = self._state(update_id)
+        if not self.enabled or state is None or not _is_pending(state):
             return False
+        entity_id = state.entity_id
         version = _latest(state)
-        attempts = self._attempts.get(entity_id)
+        attempts = self._attempts.get(update_id)
         if attempts is None or attempts.version != version:
-            attempts = self._attempts[entity_id] = _Attempts(version)
+            attempts = self._attempts[update_id] = _Attempts(version)
         if attempts.count >= MAX_ATTEMPTS:
             return False
         attempts.count += 1
@@ -233,13 +246,13 @@ class AutoUpdater:
             _LOGGER.exception("Installing %s failed", entity_id)
             error = err
 
-        state = self.hass.states.get(entity_id)
+        state = self._state(update_id)
         if state is not None and state.state == STATE_OFF:
-            self._attempts.pop(entity_id, None)
+            self._attempts.pop(update_id, None)
             return False
         if not self.enabled:
             return False
-        if self._attempts.get(entity_id) is not attempts:
+        if self._attempts.get(update_id) is not attempts:
             # Turned off and on during the install, which starts the count again
             return True
         if _latest(state) not in (None, version):
@@ -257,23 +270,23 @@ class AutoUpdater:
         return True
 
     @callback
-    def _async_retry_later(self, entity_id: str) -> None:
+    def _async_retry_later(self, update_id: str) -> None:
         """Queue an update again after the delay; it stays busy until then."""
 
         @callback
         def _async_retry(_now) -> None:
-            self._retries.pop(entity_id, None)
-            self._queue.put_nowait(entity_id)
+            self._retries.pop(update_id, None)
+            self._queue.put_nowait(update_id)
 
-        self._retries[entity_id] = async_call_later(
+        self._retries[update_id] = async_call_later(
             self.hass, RETRY_DELAY, _async_retry
         )
 
     @callback
     def _async_cancel_retries(self) -> None:
-        for entity_id, unsub in self._retries.items():
+        for update_id, unsub in self._retries.items():
             unsub()
-            self._busy.discard(entity_id)
+            self._busy.discard(update_id)
         self._retries.clear()
 
     @callback

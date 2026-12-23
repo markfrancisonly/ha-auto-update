@@ -38,6 +38,7 @@ class FakeMarketplace:
         self.state_after_failure = "on"
         # Set to hold an install until the event is set
         self.hold: asyncio.Event | None = None
+        self.entity_id = UPDATE
         self.calls = 0
         self.installed = "1.0"
         self.latest = "2.0"
@@ -49,7 +50,7 @@ class FakeMarketplace:
 
     def write(self, in_progress: bool = False) -> None:
         self.hass.states.async_set(
-            UPDATE,
+            self.entity_id,
             "off" if self.installed == self.latest else "on",
             {
                 ATTR_INSTALLED_VERSION: self.installed,
@@ -57,6 +58,15 @@ class FakeMarketplace:
                 ATTR_IN_PROGRESS: in_progress,
             },
         )
+
+    def rename(self, entity_id: str) -> None:
+        """Rename the entity; its state moves along, as the entity does it."""
+        er.async_get(self.hass).async_update_entity(
+            self.entity_id, new_entity_id=entity_id
+        )
+        self.hass.states.async_remove(self.entity_id)
+        self.entity_id = entity_id
+        self.write()
 
     async def _install(self, call: ServiceCall) -> None:
         self.calls += 1
@@ -68,7 +78,7 @@ class FakeMarketplace:
             if self.state_after_failure == "on":
                 self.write()
             else:
-                self.hass.states.async_set(UPDATE, self.state_after_failure)
+                self.hass.states.async_set(self.entity_id, self.state_after_failure)
             raise HomeAssistantError("Download failed")
         self.installed = self.latest
         self.write()
@@ -271,6 +281,31 @@ async def test_unavailable_after_failure_keeps_attempts(
     fake.write()
     await hass.async_block_till_done()
     assert fake.calls == MAX_ATTEMPTS
+
+
+async def test_rename_keeps_attempts(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A renamed update keeps its retry delay and what was given up on."""
+    fake = FakeMarketplace(hass, fail=True)
+    await _setup(hass)
+    fake.rename("update.renamed")
+    await hass.async_block_till_done()
+    assert fake.calls == 1
+    for attempt in range(2, MAX_ATTEMPTS + 1):
+        await _wait_retry(hass, freezer)
+        assert fake.calls == attempt
+
+    fake.rename("update.renamed_again")
+    await hass.async_block_till_done()
+    assert fake.calls == MAX_ATTEMPTS
+
+    # The new name is followed
+    fake.fail = False
+    fake.latest = "3.0"
+    fake.write()
+    await hass.async_block_till_done()
+    assert fake.installed == "3.0"
 
 
 @pytest.mark.parametrize(
