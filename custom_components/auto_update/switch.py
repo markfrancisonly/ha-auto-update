@@ -40,6 +40,13 @@ class AutoUpdateSwitch(AutoUpdateEntity, SwitchEntity, RestoreEntity):
         self._attr_is_on = last is None or last.state != STATE_OFF
         self.updater.async_set_enabled(self._attr_is_on)
 
+    async def async_will_remove_from_hass(self) -> None:
+        """Install nothing while the switch is disabled, as after a restart."""
+        await super().async_will_remove_from_hass()
+        # A rename removes it too, and must leave waiting retries alone
+        if not self.enabled:
+            self.updater.async_set_enabled(False)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._set(True)
 
@@ -47,6 +54,9 @@ class AutoUpdateSwitch(AutoUpdateEntity, SwitchEntity, RestoreEntity):
         self._set(False)
 
     def _set(self, on: bool) -> None:
+        if not self.enabled:
+            # Called just before the entity was disabled
+            return
         self._attr_is_on = on
         self.updater.async_set_enabled(on)
         self.async_write_ha_state()

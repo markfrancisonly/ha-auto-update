@@ -17,9 +17,12 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    MockToggleEntity,
     async_fire_time_changed,
+    setup_test_component_platform,
 )
 
 from custom_components.auto_update.const import DOMAIN, MAX_ATTEMPTS, RETRY_DELAY
@@ -261,6 +264,66 @@ async def test_switch_off_and_on_during_last_attempt(
     await hass.async_block_till_done()
     await _wait_retry(hass, freezer)
     assert fake.calls == MAX_ATTEMPTS + 1
+
+
+async def test_disabled_switch(hass: HomeAssistant) -> None:
+    """Disabling the switch entity stops installs at once and after a reload."""
+    fake = FakeMarketplace(hass)
+    entry = await _setup(hass)
+    assert fake.calls == 1
+    er.async_get(hass).async_update_entity(
+        _entity_id(hass, entry, "switch", "auto_update"),
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    await hass.async_block_till_done()
+    fake.latest = "3.0"
+    fake.write()
+    await hass.async_block_till_done()
+    assert fake.calls == 1
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert fake.calls == 1
+
+
+async def test_disabled_switch_ignores_a_late_turn_on(hass: HomeAssistant) -> None:
+    """A turn on that was under way when the switch was disabled changes nothing."""
+    other = MockToggleEntity("Other", "off")
+    setup_test_component_platform(hass, "switch", [other])
+    assert await async_setup_component(hass, "switch", {"switch": {"platform": "test"}})
+    entry = await _setup(hass)
+    switch = _entity_id(hass, entry, "switch", "auto_update")
+    await _turn(hass, switch, "off")
+    fake = FakeMarketplace(hass)
+
+    # With two targets each entity's call is a task of its own, which runs
+    # only after the registry change below
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": [switch, other.entity_id]}, blocking=False
+    )
+    er.async_get(hass).async_update_entity(
+        switch, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert other.is_on
+    assert fake.calls == 0
+
+
+async def test_rename_switch_keeps_retry_delay(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Renaming the switch, which can remove and add it, retries nothing early."""
+    fake = FakeMarketplace(hass, fail=True)
+    entry = await _setup(hass)
+    er.async_get(hass).async_update_entity(
+        _entity_id(hass, entry, "switch", "auto_update"),
+        new_entity_id="switch.renamed",
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.renamed").state == "on"
+    assert fake.calls == 1
+    await _wait_retry(hass, freezer)
+    assert fake.calls == 2
 
 
 async def test_unavailable_after_failure_keeps_attempts(
