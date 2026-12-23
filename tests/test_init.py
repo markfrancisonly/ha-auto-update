@@ -32,6 +32,9 @@ class FakeMarketplace:
     def __init__(self, hass: HomeAssistant, fail: bool = False) -> None:
         self.hass = hass
         self.fail = fail
+        # What a failed install leaves behind: "on", or "unavailable" when
+        # GitHub can't be reached
+        self.state_after_failure = "on"
         self.calls = 0
         self.installed = "1.0"
         self.latest = "2.0"
@@ -57,7 +60,10 @@ class FakeMarketplace:
         self.write(in_progress=True)
         if self.fail:
             # A failed install clears in_progress, as the update entity does
-            self.write()
+            if self.state_after_failure == "on":
+                self.write()
+            else:
+                self.hass.states.async_set(UPDATE, self.state_after_failure)
             raise HomeAssistantError("Download failed")
         self.installed = self.latest
         self.write()
@@ -180,6 +186,26 @@ async def test_switch(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> No
     await hass.async_block_till_done()
     assert fake.calls == MAX_ATTEMPTS + 1
     assert hass.states.get(UPDATE).state == "off"
+
+
+async def test_unavailable_after_failure_keeps_attempts(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """An update that drops out after a failure gets no attempts for free."""
+    fake = FakeMarketplace(hass, fail=True)
+    fake.state_after_failure = "unavailable"
+    await _setup(hass)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        assert fake.calls == attempt
+        # Reachable again: the delay still holds
+        fake.write()
+        await hass.async_block_till_done()
+        assert fake.calls == attempt
+        await _wait_retry(hass, freezer)
+
+    fake.write()
+    await hass.async_block_till_done()
+    assert fake.calls == MAX_ATTEMPTS
 
 
 @pytest.mark.parametrize(

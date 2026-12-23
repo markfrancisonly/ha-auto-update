@@ -14,7 +14,7 @@ from homeassistant.components.update import (
 )
 from homeassistant.components.update import DOMAIN as UPDATE_DOMAIN
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_ENTITY_ID, STATE_ON
+from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
 from homeassistant.core import (
     Event,
     EventStateChangedData,
@@ -217,7 +217,7 @@ class AutoUpdater:
             return False
         attempts.count += 1
 
-        error: Exception | None = None
+        error: Exception | str = "still not installed"
         try:
             await self.hass.services.async_call(
                 UPDATE_DOMAIN,
@@ -232,10 +232,10 @@ class AutoUpdater:
             error = err
 
         state = self.hass.states.get(entity_id)
-        if not _is_pending(state):
+        if state is not None and state.state == STATE_OFF:
             self._attempts.pop(entity_id, None)
             return False
-        if _latest(state) != version:
+        if _latest(state) not in (None, version):
             return True
         if attempts.count >= MAX_ATTEMPTS:
             _LOGGER.warning(
@@ -243,7 +243,7 @@ class AutoUpdater:
                 entity_id,
                 version,
                 attempts.count,
-                error or "still not installed",
+                error,
             )
             return False
         _LOGGER.debug("Retrying %s in %s s: %s", entity_id, RETRY_DELAY, error)
