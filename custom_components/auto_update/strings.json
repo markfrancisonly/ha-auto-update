@@ -20,11 +20,6 @@
           }
         }
       }
-    },
-    "switch": {
-      "auto_update": {
-        "name": "Auto update"
-      }
     }
   }
 }
